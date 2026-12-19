@@ -6,6 +6,23 @@ The latest three releases, newest first. The complete history is in
 
 ---
 
+## [0.2.0] - 2026-12-19
+
+Minor release: updates `github.com/3leaps/yamlprims` to v0.4.0 (spec revision
+1.9), replaces the local YAML-to-JSON walker with `yamlprims`' iterative
+`EncodeIJSONWith`, adds opt-in `--multi-doc=ndjson|array` for multi-document
+YAML bundles, reports `yamlprims_spec` and both library pins in
+`canondocs info`, and adds a Digest stability section to `README.md` plus
+`SECURITY.md`.
+
+**Digest change vs. v0.1.x:** YAML files whose last line is a clip- or
+keep-chomped block scalar with no final line break no longer gain a synthetic
+trailing LF (for example `k: |\n  x` without trailing LF now canonicalizes to
+`{"k":"x"}` instead of `{"k":"x\n"}`). Block scalars ending with a newline are
+unchanged.
+
+Details: [docs/releases/v0.2.0.md](docs/releases/v0.2.0.md).
+
 ## [0.1.2] - 2026-12-19
 
 Security and maintenance release: updates `github.com/3leaps/yamlprims` to
@@ -25,18 +42,3 @@ tooling binds the CI-artifact download more tightly to the signed tag and its
 recorded ceremony anchor.
 
 Details: [docs/releases/v0.1.1.md](docs/releases/v0.1.1.md).
-
-## [0.1.0] - 2026-11-12
-
-First release: a single Go executable that writes RFC 8785 (JCS) canonical
-JSON, `sha256:` digests and golden vector records from JSON, YAML 1.2 Core or
-NDJSON input, with no separately installed runtime, network calls or state.
-
-- `canondocs jcs` with `--check`, `--digest` and `--vector`; `--ndjson-array
-  [--head N]` prefix cuts; `--sort-set` canonical sets; fail-closed YAML
-  projection (`--allow-merge-keys` to apply `<<`); input limits.
-- `canondocs info`, `canondocs version [--json]` and `canondocs doctor`.
-- Signed release tag and checksum manifests; Homebrew tap, Scoop bucket and
-  `go install` distribution.
-
-Details: [docs/releases/v0.1.0.md](docs/releases/v0.1.0.md).

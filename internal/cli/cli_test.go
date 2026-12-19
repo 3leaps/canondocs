@@ -386,6 +386,9 @@ func TestInfoVersionDoctor(t *testing.T) {
 	if !strings.Contains(out, `"scheme":"jcs/rfc8785"`) || !strings.Contains(out, `"corpus_digest":"`+canon.CorpusDigest+`"`) {
 		t.Fatalf("info %q", out)
 	}
+	if !strings.Contains(out, `"yamlprims_spec":"`+YAMLSpecRevision+`"`) || !strings.Contains(out, `"pins":{"canonprims":"`+canonprimsPin+`","yamlprims":"`+yamlprimsPin+`"}`) {
+		t.Fatalf("info missing pins/spec: %q", out)
+	}
 
 	out, _, code = run(t, "", "version")
 	if code != ExitOK || out != "canondocs "+Version+"\n" {
@@ -412,5 +415,66 @@ func TestVersionMatchesFile(t *testing.T) {
 	}
 	if strings.TrimSpace(string(b)) != Version {
 		t.Fatalf("VERSION %q, Version %q", strings.TrimSpace(string(b)), Version)
+	}
+}
+
+func TestPinsMatchGoMod(t *testing.T) {
+	b, err := os.ReadFile("../../go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(b)
+	if !strings.Contains(text, "github.com/3leaps/canonprims "+canonprimsPin) {
+		t.Fatalf("go.mod does not pin canonprims %s", canonprimsPin)
+	}
+	if !strings.Contains(text, "github.com/3leaps/yamlprims "+yamlprimsPin) {
+		t.Fatalf("go.mod does not pin yamlprims %s", yamlprimsPin)
+	}
+}
+
+func TestMultiDocCLI(t *testing.T) {
+	stream := "---\nb: 2\na: 1\n---\nkind: Policy\nname: alpha\n"
+
+	// Default refuses multi-doc YAML.
+	_, errs, code := run(t, stream, "jcs", "--from", "yaml")
+	if code != ExitRefused || !strings.Contains(errs, "multi_document_stream") {
+		t.Fatalf("default multi-doc: exit %d %q", code, errs)
+	}
+
+	// --multi-doc=ndjson emits one canonical line per document.
+	out, errs, code := run(t, stream, "jcs", "--from", "yaml", "--multi-doc=ndjson")
+	if code != ExitOK || errs != "" || out != "{\"a\":1,\"b\":2}\n{\"kind\":\"Policy\",\"name\":\"alpha\"}\n" {
+		t.Fatalf("ndjson: exit %d %q %q", code, out, errs)
+	}
+
+	// --multi-doc=array emits one canonical JSON array; works with --digest, --vector, --sort-set.
+	out, errs, code = run(t, stream, "jcs", "--from", "yaml", "--multi-doc=array")
+	if code != ExitOK || errs != "" || out != `[{"a":1,"b":2},{"kind":"Policy","name":"alpha"}]` {
+		t.Fatalf("array: exit %d %q %q", code, out, errs)
+	}
+	dig, errs, code := run(t, stream, "jcs", "--from", "yaml", "--multi-doc=array", "--digest")
+	if code != ExitOK || errs != "" || !strings.HasPrefix(dig, "sha256:") || !strings.HasSuffix(dig, "\n") {
+		t.Fatalf("array digest: exit %d %q %q", code, dig, errs)
+	}
+	vec, errs, code := run(t, stream, "jcs", "--from", "yaml", "--multi-doc=array", "--vector")
+	if code != ExitOK || errs != "" || !strings.Contains(vec, strings.TrimSpace(dig)) {
+		t.Fatalf("array vector: exit %d %q %q", code, vec, errs)
+	}
+	out, errs, code = run(t, "---\nz: 1\n---\na: 1\n", "jcs", "--from", "yaml", "--multi-doc=array", "--sort-set")
+	if code != ExitOK || errs != "" || out != `[{"a":1},{"z":1}]` {
+		t.Fatalf("array sort-set: exit %d %q %q", code, out, errs)
+	}
+
+	// Usage errors.
+	for _, args := range [][]string{
+		{"jcs", "--from", "yaml", "--multi-doc=bogus"},
+		{"jcs", "--from", "json", "--multi-doc=array"},
+		{"jcs", "--from", "yaml", "--multi-doc=ndjson", "--digest"},
+		{"jcs", "--from", "yaml", "--multi-doc=ndjson", "--vector"},
+		{"jcs", "--from", "yaml", "--multi-doc=ndjson", "--sort-set"},
+	} {
+		if _, _, code := run(t, stream, args...); code != ExitUsage {
+			t.Fatalf("%v: exit %d, want ExitUsage", args, code)
+		}
 	}
 }

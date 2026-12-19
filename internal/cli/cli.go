@@ -22,6 +22,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
 
@@ -31,7 +32,7 @@ import (
 )
 
 // Version is the canondocs version; release builds set it with -ldflags.
-var Version = "0.1.2"
+var Version = "0.2.0"
 
 // Exit codes.
 const (
@@ -44,6 +45,17 @@ const (
 
 // YAMLProjection names the YAML to I-JSON projection rules implemented here.
 const YAMLProjection = "yaml/jcs-rfc8785-v0"
+
+// YAMLSpecRevision is the yamlprims specification revision implemented by the
+// pinned yamlprims module.
+const YAMLSpecRevision = "1.9"
+
+// Fallback module pin strings used when build info is unavailable. Tests
+// verify these agree with go.mod.
+const (
+	canonprimsPin = "v0.2.0"
+	yamlprimsPin  = "v0.4.0"
+)
 
 const name = "canondocs"
 
@@ -123,6 +135,9 @@ Options:
   --sort-set                    treat the array as a set: sort elements by their
                                 canonical bytes, refuse duplicates
   --allow-merge-keys            apply YAML "<<" merge keys instead of refusing them
+  --multi-doc ndjson|array      accept multi-document YAML streams (ndjson: one
+                                canonical line per document; array: one canonical
+                                JSON array); single-document refusal is the default
   --max-bytes N                 largest input in bytes (default 16777216)
   --max-depth N                 deepest array/object nesting (default 64)
   --max-object-members N        most members in one object (default 65536)
@@ -138,6 +153,7 @@ var jcsFlags = []flagSpec{
 	{"head", true},
 	{"sort-set", false},
 	{"allow-merge-keys", false},
+	{"multi-doc", true},
 	{"max-bytes", true},
 	{"max-depth", true},
 	{"max-object-members", true},
@@ -163,7 +179,8 @@ type jcsConfig struct {
 	vector         bool
 	sortSet        bool
 	allowMergeKeys bool
-	head           int // 0: all lines
+	multiDoc       string // "", "ndjson", "array"
+	head           int    // 0: all lines
 	limits         canon.Limits
 }
 
@@ -239,6 +256,20 @@ func parseJCS(args []string) (*jcsConfig, bool, error) {
 
 	if headSet && c.format != FormatNDJSON {
 		return nil, false, usagef("--head needs NDJSON input (--ndjson-array or --from ndjson)")
+	}
+	if s, ok := p.values["multi-doc"]; ok {
+		switch s {
+		case "ndjson", "array":
+			c.multiDoc = s
+		default:
+			return nil, false, usagef("--multi-doc must be ndjson or array, got %q", s)
+		}
+	}
+	if c.multiDoc != "" && c.format != FormatYAML {
+		return nil, false, usagef("--multi-doc needs YAML input")
+	}
+	if c.multiDoc == "ndjson" && (c.digest || c.vector || c.sortSet) {
+		return nil, false, usagef("--multi-doc=ndjson cannot be combined with --digest, --vector or --sort-set; use --multi-doc=array")
 	}
 	if c.allowMergeKeys && c.format != FormatYAML {
 		return nil, false, usagef("--allow-merge-keys needs YAML input")
@@ -331,6 +362,12 @@ func canonicalOutput(c *jcsConfig, input []byte) ([]byte, error) {
 	switch c.format {
 	case FormatYAML:
 		o := yamljcs.Options{Limits: c.limits, AllowMergeKeys: c.allowMergeKeys}
+		switch c.multiDoc {
+		case "ndjson":
+			return yamljcs.CanonicalizeMultiDocNDJSON(input, o)
+		case "array":
+			return yamljcs.CanonicalizeMultiDocArray(input, o, c.sortSet)
+		}
 		if c.sortSet {
 			return yamljcs.SortCanonicalSet(input, o)
 		}
@@ -457,6 +494,19 @@ func runInfo(args []string, env Env) (int, error) {
 	return output(env, append(doc, '\n')), nil
 }
 
+// pinVersion returns the module version from Go build info when present,
+// falling back to the compiled pin constant.
+func pinVersion(modPath, fallback string) string {
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, dep := range bi.Deps {
+			if dep.Path == modPath && dep.Version != "" {
+				return dep.Version
+			}
+		}
+	}
+	return fallback
+}
+
 // schemeInfo returns the canonical JSON description of scheme s.
 func schemeInfo(s canon.Scheme) ([]byte, error) {
 	i, err := canon.Info(s)
@@ -470,6 +520,11 @@ func schemeInfo(s canon.Scheme) ([]byte, error) {
 		"corpus_digest":   i.CorpusDigest,
 		"inputs":          []string{string(FormatJSON), string(FormatNDJSON), string(FormatYAML)},
 		"yaml_projection": YAMLProjection,
+		"yamlprims_spec":  YAMLSpecRevision,
+		"pins": map[string]string{
+			"canonprims": pinVersion("github.com/3leaps/canonprims", canonprimsPin),
+			"yamlprims":  pinVersion("github.com/3leaps/yamlprims", yamlprimsPin),
+		},
 	})
 }
 

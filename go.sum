@@ -1,4 +1,4 @@
 github.com/3leaps/canonprims v0.2.0 h1:GYz2PXOPWi6bfiW+fnuc9mAgHiW+CLrIhDtmMHTK1qg=
 github.com/3leaps/canonprims v0.2.0/go.mod h1:sSaMwIuol+fkeWFWBaQh/OZH550t81yIlNJLEr8Pzu0=
-github.com/3leaps/yamlprims v0.3.1 h1:EkWOzZNtNFf2iWoRcHiWrpMyE5przT9/D35fdJo5ghU=
-github.com/3leaps/yamlprims v0.3.1/go.mod h1:pmG5H0KnQzAQNNr7oDVncZq8uw0pihOLH+nH+nlxOuE=
+github.com/3leaps/yamlprims v0.4.0 h1:b8/T7JfedVqOjH2f4iBTNexYiyHtuJGg5rxB+WfPuMw=
+github.com/3leaps/yamlprims v0.4.0/go.mod h1:pmG5H0KnQzAQNNr7oDVncZq8uw0pihOLH+nH+nlxOuE=

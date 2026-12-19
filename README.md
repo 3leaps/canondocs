@@ -19,7 +19,7 @@ only dependencies are two pure-Go libraries:
 
 ```sh
 brew install 3leaps/tap/canondocs                          # macOS Apple Silicon, Linux
-go install github.com/3leaps/canondocs/cmd/canondocs@v0.1.2
+go install github.com/3leaps/canondocs/cmd/canondocs@v0.2.0
 ```
 
 ```powershell
@@ -64,7 +64,12 @@ canondocs jcs --ndjson-array --head 4 --digest journal.ndjson
 canondocs jcs --sort-set --from yaml holds.yaml
 canondocs jcs --sort-set --check seals.json
 
-canondocs info               # scheme description, canonical JSON
+# Multi-document YAML streams (opt-in; single-document refusal is the default)
+canondocs jcs --multi-doc=ndjson bundle.yaml
+canondocs jcs --multi-doc=array --digest bundle.yaml
+canondocs jcs --multi-doc=array --sort-set --digest bundle.yaml
+
+canondocs info               # scheme description, yamlprims spec & pins, canonical JSON
 canondocs version [--json]   # "canondocs X.Y.Z", or canonical JSON
 canondocs doctor             # built-in self-check
 ```
@@ -87,6 +92,9 @@ Usage errors (exit 2):
 - `--check` with YAML or NDJSON input (only JSON input can already be
   canonical);
 - `--allow-merge-keys` without YAML input;
+- `--multi-doc` without YAML input, an unknown `--multi-doc` mode, or
+  `--multi-doc=ndjson` combined with `--digest`, `--vector` or `--sort-set`
+  (use `--multi-doc=array` for a single digest, vector or sorted set);
 - `--head` without NDJSON input, or `--head 0`;
 - `--ndjson-array` with `--from json`, `--from yaml`, or a YAML file name;
 - more than one of `--check`, `--digest`, `--vector` (`--check --sort-set`
@@ -106,9 +114,9 @@ Usage errors (exit 2):
 At most `max-bytes + 1` bytes are read from a file or stdin; with
 `--ndjson-array --head N`, reading stops after the N-th line, so the answer
 does not wait for the rest of the stream. YAML input is additionally limited
-to 255 levels of nesting, two documents, and the yamlprims default node and
-alias budgets, which bound the size of the projected JSON (an alias-expansion
-bomb is `too_large`).
+to 255 levels of nesting, one document by default (or the `yamlprims` default
+document budget with `--multi-doc`), and the `yamlprims` default node, alias
+and I-JSON output-byte budgets (an alias-expansion bomb is `too_large`).
 
 ### Exit codes
 
@@ -140,10 +148,14 @@ must each end with LF, with no CR LF and no blank lines.
 A YAML document is projected onto I-JSON (RFC 7493) under six rules, then
 canonicalized under RFC 8785. Every rule fails closed.
 
-1. **One document.** The stream holds exactly one document. A stream with no
-   document (empty, whitespace, comments only) is `empty_stream`; more than
-   one is `multi_document_stream`. An explicit empty document (`---`) or an
-   explicit `null` / `~` is JSON `null`.
+1. **One document (default).** By default the stream holds exactly one
+   document. A stream with no document (empty, whitespace, comments only) is
+   `empty_stream`; more than one is `multi_document_stream`. An explicit empty
+   document (`---`) or an explicit `null` / `~` is JSON `null`. Pass
+   `--multi-doc=ndjson` to emit one canonical JSON line per document, or
+   `--multi-doc=array` to wrap all documents into a single canonical JSON
+   array (which combines with `--digest`, `--vector` and `--sort-set`). Empty
+   streams are still refused as `empty_stream`.
 2. **Safe integers.** Integers lie in `-(2^53-1)` .. `2^53-1`; anything else
    (including `±2^53`, the 64-bit extremes and `2^64`) is
    `integer_outside_ijson`. This is stricter than the JSON number rule above,
@@ -171,6 +183,26 @@ Conformance vectors for these rules are in
 lists each input file with either its canonical output and SHA-256 or its
 refusal code. An optional `options` member (`{"allow_merge_keys": true}`)
 gives the CLI options for a case.
+
+## Digest stability
+
+A `canondocs` YAML digest covers the full pipeline:
+
+```text
+YAML 1.2.2 Core Schema -> RFC 7493 I-JSON (yamlprims) -> RFC 8785 JCS (canonprims) -> SHA-256
+```
+
+Everything outside that domain is refused fail-closed rather than normalized
+or guessed: multi-document streams without `--multi-doc`, non-string keys,
+duplicate keys, non-finite floats, integers outside `-(2^53-1)..2^53-1`,
+non-Core tags, Unicode noncharacters, and `<<` merge keys without
+`--allow-merge-keys`.
+
+A specification-level fix in `yamlprims` or `canonprims` that changes a loaded
+value changes the resulting digest and is called out explicitly in the release
+notes with examples. Run `canondocs info` to inspect `yamlprims_spec` and
+`pins` (`canonprims` and `yamlprims` versions) so any recorded digest can be
+tied to the exact rules and library pins that produced it.
 
 ## Release verification
 
