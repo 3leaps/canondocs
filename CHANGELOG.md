@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-19
+
+### Security
+
+- Updates `github.com/3leaps/yamlprims` from v0.2.1 to v0.3.1, resolving
+  [GHSA-5v8m-gxw9-c82j](https://github.com/3leaps/yamlprims/security/advisories/GHSA-5v8m-gxw9-c82j)
+  (non-termination when loading a block scalar indented 14 or more columns that
+  ends inside indentation).
+
+### Changed
+
+- `github.com/3leaps/canonprims` is now v0.2.0 (was v0.1.5). Canonical output,
+  digests, vectors, refusals and exit codes are unchanged across the
+  conformance suite.
+
 ### Fixed
 
 - Release tooling: the CI-artifact download no longer asks GitHub to filter
@@ -43,6 +58,7 @@ All notable changes to this project are documented here. The format follows
   checksum manifests; tagged-commit public-key staging; published-release and
   Homebrew/Scoop/Go-proxy registry verification; each with a test suite.
 
-[Unreleased]: https://github.com/3leaps/canondocs/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/3leaps/canondocs/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/3leaps/canondocs/releases/tag/v0.1.2
 [0.1.1]: https://github.com/3leaps/canondocs/releases/tag/v0.1.1
 [0.1.0]: https://github.com/3leaps/canondocs/releases/tag/v0.1.0

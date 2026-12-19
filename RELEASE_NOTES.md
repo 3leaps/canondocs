@@ -6,6 +6,17 @@ The latest three releases, newest first. The complete history is in
 
 ---
 
+## [0.1.2] - 2026-12-19
+
+Security and maintenance release: updates `github.com/3leaps/yamlprims` to
+v0.3.1 (resolving
+[GHSA-5v8m-gxw9-c82j](https://github.com/3leaps/yamlprims/security/advisories/GHSA-5v8m-gxw9-c82j))
+and `github.com/3leaps/canonprims` to v0.2.0. Command-line behavior and
+canonical output are unchanged on valid inputs. Maintainer release tooling
+drops the status filter when listing completed release workflow runs.
+
+Details: [docs/releases/v0.1.2.md](docs/releases/v0.1.2.md).
+
 ## [0.1.1] - 2026-11-13
 
 Maintenance release: built against `github.com/3leaps/yamlprims` v0.2.1, with
