@@ -14,3 +14,5 @@ jq -e --arg commit "$(git rev-parse HEAD)" --arg tag "$CANONDOCS_RELEASE_TAG" \
     '.tag == $tag and .object.type == "commit" and .object.sha == $commit and .verification.verified == true and .verification.reason == "valid"' \
     <<< "$tag_json" > /dev/null || tag_die 'GitHub does not report verified tag at HEAD'
 echo '[ok] remote signed tag matches local object and GitHub verification'
+echo "export CANONDOCS_EXPECTED_TAG_OBJECT=$local_object"
+echo "export CANONDOCS_EXPECTED_COMMIT=$(git rev-parse HEAD)"

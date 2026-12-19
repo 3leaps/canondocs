@@ -64,9 +64,8 @@ func hex8(r rune) string {
 
 func walk(t *testing.T, n yaml.Node) ([]byte, error) {
 	t.Helper()
-	w := walker{limits: DefaultLimits()}
-	err := w.node(n, 0)
-	return w.out, err
+	o := Options{Limits: DefaultLimits()}
+	return encodeNode(n, o, LoadOptions(o), false)
 }
 
 func code(err error) Code {
@@ -229,5 +228,169 @@ func TestAliasBombRefused(t *testing.T) {
 	_, err := Canonicalize([]byte(doc), Options{Limits: DefaultLimits()})
 	if code(err) != TooLarge {
 		t.Fatalf("%v", err)
+	}
+}
+
+func TestZeroLimitsPreChecks(t *testing.T) {
+	o := Options{Limits: DefaultLimits()}
+	o.Limits.MaxDepth = 0
+	if _, err := ToJSON([]byte("[1]"), o); code(err) != TooDeep {
+		t.Fatalf("MaxDepth=0 sequence: %v", err)
+	}
+	if _, err := ToJSON([]byte("a: 1"), o); code(err) != TooDeep {
+		t.Fatalf("MaxDepth=0 mapping: %v", err)
+	}
+	if out, err := ToJSON([]byte("42"), o); err != nil || string(out) != "42" {
+		t.Fatalf("MaxDepth=0 scalar: %q %v", out, err)
+	}
+
+	o2 := Options{Limits: DefaultLimits()}
+	o2.Limits.MaxStringBytes = 0
+	if _, err := ToJSON([]byte(`"a"`), o2); code(err) != TooLarge {
+		t.Fatalf("MaxStringBytes=0 non-empty string: %v", err)
+	}
+	if _, err := ToJSON([]byte(`["a"]`), o2); code(err) != TooLarge {
+		t.Fatalf("MaxStringBytes=0 nested string: %v", err)
+	}
+	if _, err := ToJSON([]byte(`a: 1`), o2); code(err) != TooLarge {
+		t.Fatalf("MaxStringBytes=0 mapping key: %v", err)
+	}
+	if out, err := ToJSON([]byte(`""`), o2); err != nil || string(out) != `""` {
+		t.Fatalf("MaxStringBytes=0 empty string: %q %v", out, err)
+	}
+
+	o3 := Options{Limits: DefaultLimits()}
+	o3.Limits.MaxObjectMembers = 0
+	if _, err := ToJSON([]byte(`a: 1`), o3); code(err) != TooLarge {
+		t.Fatalf("MaxObjectMembers=0 1-entry mapping: %v", err)
+	}
+	if _, err := ToJSON([]byte(`[{a: 1}]`), o3); code(err) != TooLarge {
+		t.Fatalf("MaxObjectMembers=0 nested mapping: %v", err)
+	}
+	if out, err := ToJSON([]byte(`{}`), o3); err != nil || string(out) != `{}` {
+		t.Fatalf("MaxObjectMembers=0 empty mapping: %q %v", out, err)
+	}
+}
+
+func TestOutputLimitExceededMapsToTooLarge(t *testing.T) {
+	// Verify yaml.ErrorKindOutputLimitExceeded maps to TooLarge in both
+	// single-document and multi-document modes.
+	yerr := &yaml.Error{Kind: yaml.ErrorKindOutputLimitExceeded, Message: "output exceeds max_output_bytes"}
+	if r := fromYAMLError(yerr, false); r.Code != TooLarge {
+		t.Fatalf("single-doc output limit: got %v, want too_large", r.Code)
+	}
+	if r := fromYAMLError(yerr, true); r.Code != TooLarge {
+		t.Fatalf("multi-doc output limit: got %v, want too_large", r.Code)
+	}
+	// Exercise EncodeIJSONWith hitting MaxOutputBytes directly.
+	o := Options{Limits: DefaultLimits()}
+	yopts := LoadOptions(o)
+	yopts.Limits.MaxOutputBytes = 4
+	if _, err := encodeNode(yaml.NewSyntheticNode(yaml.StringValue("hello")), o, yopts, false); code(err) != TooLarge {
+		t.Fatalf("encodeNode MaxOutputBytes: %v", err)
+	}
+}
+
+func TestMultiDocArrayDepthAccounting(t *testing.T) {
+	// MaxDepth=0: outer array wrapper itself is depth 1 -> refused.
+	o0 := Options{Limits: DefaultLimits()}
+	o0.Limits.MaxDepth = 0
+	for _, sortSet := range []bool{false, true} {
+		if _, err := CanonicalizeMultiDocArray([]byte("1\n"), o0, sortSet); code(err) != TooDeep {
+			t.Fatalf("MaxDepth=0 sortSet=%v: %v", sortSet, err)
+		}
+	}
+
+	// MaxDepth=1: scalar doc fits inside depth-1 array; sequence doc is depth 2 -> refused.
+	o1 := Options{Limits: DefaultLimits()}
+	o1.Limits.MaxDepth = 1
+	for _, sortSet := range []bool{false, true} {
+		out, err := CanonicalizeMultiDocArray([]byte("---\n1\n---\n2\n"), o1, sortSet)
+		if err != nil || string(out) != "[1,2]" {
+			t.Fatalf("MaxDepth=1 scalars sortSet=%v: %q %v", sortSet, out, err)
+		}
+		if _, err := CanonicalizeMultiDocArray([]byte("---\n[1]\n"), o1, sortSet); code(err) != TooDeep {
+			t.Fatalf("MaxDepth=1 nested seq sortSet=%v: %v", sortSet, err)
+		}
+	}
+}
+
+func TestMultiDocAggregateOutputBudget(t *testing.T) {
+	// Two 1-byte scalars "[1,2]" need 5 bytes with array framing, or 4 bytes in NDJSON.
+	// Exceeding the aggregate output budget must return TooLarge.
+	o := Options{Limits: DefaultLimits()}
+	if _, err := canonicalizeStreamWithBudget([]byte("---\n1\n---\n2\n"), o, yaml.DefaultIJSONMaxOutputBytes, 1); code(err) != TooLarge {
+		t.Fatalf("exceeded aggregate budget: %v", err)
+	}
+}
+
+func TestBlockScalarEOFSemanticsV040(t *testing.T) {
+	o := Options{Limits: DefaultLimits()}
+	// Clip chomping with no final line break (spec-v1.9 §7.2 / YAML 1.2.2 [165]).
+	out, err := Canonicalize([]byte("k: |\n  x"), o)
+	if err != nil || string(out) != `{"k":"x"}` {
+		t.Fatalf("clip EOF: %q %v", out, err)
+	}
+	// Blank content line at EOF with no final line break (YAML 1.2.2 [171]).
+	out, err = Canonicalize([]byte("k: |\n  x\n   "), o)
+	if err != nil || string(out) != `{"k":"x\n "}` {
+		t.Fatalf("blank-line EOF: %q %v", out, err)
+	}
+	// Keep chomping whose only break is the header's, followed by spaces at EOF.
+	out, err = Canonicalize([]byte("k: |+\n   "), o)
+	if err != nil || string(out) != `{"k":""}` {
+		t.Fatalf("keep spaces EOF: %q %v", out, err)
+	}
+	// Block scalar terminated by a trailing line break is unchanged.
+	out, err = Canonicalize([]byte("k: |\n  x\n"), o)
+	if err != nil || string(out) != `{"k":"x\n"}` {
+		t.Fatalf("clip with LF: %q %v", out, err)
+	}
+}
+
+func TestMultiDocStream(t *testing.T) {
+	o := Options{Limits: DefaultLimits()}
+	stream := []byte("---\nb: 2\na: 1\n---\nkind: Policy\nname: alpha\n")
+
+	// Default single-document mode still refuses multi-document streams.
+	if _, err := Canonicalize(stream, o); code(err) != MultiDocumentStream {
+		t.Fatalf("default multi-doc: %v", err)
+	}
+
+	ndjson, err := CanonicalizeMultiDocNDJSON(stream, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantNDJSON := "{\"a\":1,\"b\":2}\n{\"kind\":\"Policy\",\"name\":\"alpha\"}\n"
+	if string(ndjson) != wantNDJSON {
+		t.Fatalf("ndjson: got %q, want %q", ndjson, wantNDJSON)
+	}
+
+	arr, err := CanonicalizeMultiDocArray(stream, o, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantArr := `[{"a":1,"b":2},{"kind":"Policy","name":"alpha"}]`
+	if string(arr) != wantArr {
+		t.Fatalf("array: got %q, want %q", arr, wantArr)
+	}
+
+	// Sorted set orders documents by canonical bytes and refuses duplicates.
+	unsorted := []byte("---\nz: 1\n---\na: 1\n")
+	setOut, err := CanonicalizeMultiDocArray(unsorted, o, true)
+	if err != nil || string(setOut) != `[{"a":1},{"z":1}]` {
+		t.Fatalf("sort-set: %q %v", setOut, err)
+	}
+	dup := []byte("---\na: 1\n---\na: 1\n")
+	if _, err := CanonicalizeMultiDocArray(dup, o, true); code(err) != Code(canon.DuplicateSetElement) {
+		t.Fatalf("sort-set dup: %v", err)
+	}
+
+	// Empty stream is still refused in multi-doc mode.
+	if _, err := CanonicalizeMultiDocNDJSON([]byte("# comment only\n"), o); code(err) != EmptyStream {
+		t.Fatalf("empty stream ndjson: %v", err)
+	}
+	if _, err := CanonicalizeMultiDocArray([]byte(""), o, false); code(err) != EmptyStream {
+		t.Fatalf("empty stream array: %v", err)
 	}
 }

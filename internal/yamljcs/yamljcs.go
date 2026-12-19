@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// Package yamljcs projects one YAML 1.2.2 Core Schema document onto I-JSON
-// (RFC 7493) and canonicalizes it under RFC 8785 (JCS).
+// Package yamljcs projects YAML 1.2.2 Core Schema documents onto I-JSON
+// (RFC 7493) via yamlprims' EncodeIJSONWith and canonicalizes them under
+// RFC 8785 (JCS).
 //
-// The projection follows six rules:
+// The single-document projection follows six rules:
 //
 //  1. The stream holds exactly one document. A stream with no document is
 //     empty_stream; more than one is multi_document_stream. An explicit empty
-//     document ("---") or an explicit null is JSON null.
+//     document ("---") or an explicit null is JSON null. Opt-in multi-document
+//     modes process streams of one or more documents.
 //  2. Integers lie in -(2^53-1) .. 2^53-1; any other is integer_outside_ijson.
 //  3. Floats are finite; .nan, .inf and -.inf are non_finite_number.
 //  4. Every mapping key resolves to a string; any other is non_string_key.
@@ -18,16 +20,16 @@
 //     (noncharacter); depth and size limits give too_deep and too_large.
 //
 // Ill-formed UTF-8 is invalid_utf8; any other load failure is invalid_yaml.
-// The projection emits plain JSON text, which is then canonicalized by the
-// canonprims canon package, so the JCS serialization has a single
+// The projection emits plain I-JSON text via yamlprims, which is then
+// canonicalized by the canonprims canon package, so each stage has a single
 // implementation.
 package yamljcs
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
 	"unicode/utf8"
 
 	"github.com/3leaps/canonprims/canon"
@@ -77,7 +79,7 @@ func (r *Refusal) Error() string {
 type Options struct {
 	// Limits bounds the YAML input. MaxBytes applies to the input only;
 	// depth, members and string bytes also apply to the projected JSON,
-	// whose size is bounded by the YAML loader's node and alias budgets.
+	// whose size is bounded by the YAML loader's node, alias and output budgets.
 	Limits canon.Limits
 	// AllowMergeKeys applies "<<" merge keys instead of refusing them.
 	AllowMergeKeys bool
@@ -98,11 +100,11 @@ func DefaultLimits() canon.Limits {
 const maxYAMLDepth = 255
 
 // LoadOptions returns the yamlprims options used for o: unknown tags
-// rejected, merge keys rejected unless allowed, and loader budgets derived
-// from the limits. Budgets the loader requires to be at least 1 are raised
-// to 1; the projection then enforces the exact limit.
+// rejected, merge keys rejected unless allowed, and loader/projection budgets
+// derived from the limits. Budgets the loader requires to be at least 1 are
+// raised to 1; pre-checks enforce exact zero limits.
 func LoadOptions(o Options) yaml.Options {
-	y := yaml.DefaultOptions()
+	y := yaml.DefaultIJSONOptions()
 	y.UnknownTags = yaml.UnknownTagsReject
 	if o.AllowMergeKeys {
 		y.MergeKeys = yaml.MergeKeysApply
@@ -120,18 +122,77 @@ func LoadOptions(o Options) yaml.Options {
 	// multi-document one.
 	y.Limits.MaxDocuments = 2
 	y.Limits.MaxOwnedBytes = max(y.Limits.MaxOwnedBytes, y.Limits.MaxScalarBytes, y.Limits.MaxKeyBytes)
+	y.Limits.MaxOutputBytes = max(y.Limits.MaxOutputBytes, atLeast1(l.MaxBytes))
 	return y
 }
 
-// ToJSON loads input as a single YAML document and returns it as JSON text
+// checkZeroLimits enforces exact zero limits on a loaded YAML node tree where
+// yaml.Options.Validate() requires positive (>= 1) budgets.
+func checkZeroLimits(root yaml.Node, l canon.Limits) error {
+	if l.MaxDepth > 0 && l.MaxStringBytes > 0 && l.MaxObjectMembers > 0 {
+		return nil
+	}
+	stack := []yaml.Node{root}
+	for len(stack) > 0 {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		v := n.Value()
+		switch v.Kind() {
+		case yaml.ValueKindString:
+			if l.MaxStringBytes <= 0 {
+				if s, ok := v.AsStr(); ok && len(s) > 0 {
+					return &Refusal{Code: TooLarge, Offset: nodeOffset(n), Message: "string exceeds max string bytes"}
+				}
+			}
+		case yaml.ValueKindSequence:
+			if l.MaxDepth <= 0 {
+				return &Refusal{Code: TooDeep, Offset: nodeOffset(n), Message: "nesting exceeds max depth"}
+			}
+			items, _ := v.AsSequence()
+			for i := len(items) - 1; i >= 0; i-- {
+				stack = append(stack, items[i])
+			}
+		case yaml.ValueKindMapping:
+			if l.MaxDepth <= 0 {
+				return &Refusal{Code: TooDeep, Offset: nodeOffset(n), Message: "nesting exceeds max depth"}
+			}
+			m, _ := v.AsMapping()
+			if l.MaxObjectMembers <= 0 && m.Len() > 0 {
+				return &Refusal{Code: TooLarge, Offset: nodeOffset(n), Message: "mapping exceeds max object members"}
+			}
+			for i := m.Len() - 1; i >= 0; i-- {
+				k, val := m.At(i)
+				stack = append(stack, val, k)
+			}
+		}
+	}
+	return nil
+}
+
+// encodeNode projects one loaded YAML node to I-JSON bytes via yamlprims'
+// EncodeIJSONWith, enforcing exact zero-limit pre-checks where yaml.Options
+// requires positive budgets.
+func encodeNode(n yaml.Node, o Options, yopts yaml.Options, multiDoc bool) ([]byte, error) {
+	if err := checkZeroLimits(n, o.Limits); err != nil {
+		return nil, err
+	}
+	s, yerr := yaml.EncodeIJSONWith(n, yopts)
+	if yerr != nil {
+		return nil, fromYAMLError(yerr, multiDoc)
+	}
+	return []byte(s), nil
+}
+
+// ToJSON loads input as a single YAML document and returns it as I-JSON text
 // (not canonical). Failures are *Refusal.
 func ToJSON(input []byte, o Options) ([]byte, error) {
 	if len(input) > max(o.Limits.MaxBytes, 0) {
 		return nil, &Refusal{Code: TooLarge, Offset: max(o.Limits.MaxBytes, 0), Message: "input exceeds max bytes"}
 	}
-	docs, yerr := yaml.LoadAllBytes(input, LoadOptions(o))
+	yopts := LoadOptions(o)
+	docs, yerr := yaml.LoadAllBytes(input, yopts)
 	if yerr != nil {
-		return nil, fromYAMLError(yerr)
+		return nil, fromYAMLError(yerr, false)
 	}
 	switch len(docs) {
 	case 0:
@@ -140,11 +201,7 @@ func ToJSON(input []byte, o Options) ([]byte, error) {
 	default:
 		return nil, &Refusal{Code: MultiDocumentStream, Offset: docOffset(docs[1]), Message: "stream holds more than one document"}
 	}
-	w := walker{limits: o.Limits}
-	if err := w.node(docs[0].IntoRoot(), 0); err != nil {
-		return nil, err
-	}
-	return w.out, nil
+	return encodeNode(docs[0].IntoRoot(), o, yopts, false)
 }
 
 // Canonicalize returns the RFC 8785 canonical bytes of the single YAML
@@ -170,6 +227,112 @@ func SortCanonicalSet(input []byte, o Options) ([]byte, error) {
 	return out, fromCanon(err)
 }
 
+// CanonicalizeStream loads a YAML stream of one or more documents and returns
+// the RFC 8785 canonical bytes of each document in order. Aggregate canonical
+// output across all documents is bounded by LoadOptions(o).Limits.MaxOutputBytes.
+func CanonicalizeStream(input []byte, o Options) ([][]byte, error) {
+	return canonicalizeStreamWithBudget(input, o, 0, 0)
+}
+
+// canonicalizeStreamWithBudget loads and canonicalizes every document in input
+// while enforcing a shared output ceiling across all documents plus framing
+// overhead (frameBase bytes for the envelope plus framePerDoc bytes per
+// document).
+func canonicalizeStreamWithBudget(input []byte, o Options, frameBase, framePerDoc int) ([][]byte, error) {
+	if len(input) > max(o.Limits.MaxBytes, 0) {
+		return nil, &Refusal{Code: TooLarge, Offset: max(o.Limits.MaxBytes, 0), Message: "input exceeds max bytes"}
+	}
+	yopts := LoadOptions(o)
+	yopts.Limits.MaxDocuments = yaml.DefaultIJSONOptions().Limits.MaxDocuments
+	maxOut := yopts.Limits.MaxOutputBytes
+	docs, yerr := yaml.LoadAllBytes(input, yopts)
+	if yerr != nil {
+		return nil, fromYAMLError(yerr, true)
+	}
+	if len(docs) == 0 {
+		return nil, &Refusal{Code: EmptyStream, Offset: 0, Message: "stream holds no document"}
+	}
+	pl := projectionLimits(o.Limits)
+	out := make([][]byte, 0, len(docs))
+	used := frameBase
+	if used > maxOut {
+		return nil, &Refusal{Code: TooLarge, Offset: -1, Message: "multi-document output exceeds max output bytes"}
+	}
+	for i, doc := range docs {
+		docOpts := yopts
+		rem := maxOut - used
+		if rem < 1 {
+			return nil, &Refusal{Code: TooLarge, Offset: docOffset(doc), Message: "multi-document output exceeds max output bytes"}
+		}
+		docOpts.Limits.MaxOutputBytes = rem
+		j, err := encodeNode(doc.IntoRoot(), o, docOpts, true)
+		if err != nil {
+			return nil, err
+		}
+		c, err := canon.Canonicalize(canon.JCS, j, pl)
+		if err != nil {
+			return nil, fromCanon(err)
+		}
+		need := len(c)
+		if i > 0 || frameBase == 0 {
+			need += framePerDoc
+		}
+		if need > maxOut-used {
+			return nil, &Refusal{Code: TooLarge, Offset: docOffset(doc), Message: "multi-document output exceeds max output bytes"}
+		}
+		used += need
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+// CanonicalizeMultiDocNDJSON loads a YAML stream of one or more documents and
+// emits one LF-terminated RFC 8785 canonical JSON line per document.
+func CanonicalizeMultiDocNDJSON(input []byte, o Options) ([]byte, error) {
+	docs, err := canonicalizeStreamWithBudget(input, o, 0, 1)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	for _, d := range docs {
+		buf.Write(d)
+		buf.WriteByte('\n')
+	}
+	return buf.Bytes(), nil
+}
+
+// CanonicalizeMultiDocArray loads a YAML stream of one or more documents and
+// emits one RFC 8785 canonical JSON array containing every document. When
+// sortSet is true, elements are sorted by their canonical bytes and duplicates
+// are refused. One depth level is reserved for the outer JSON array wrapper so
+// plain, --digest, --vector and --sort-set enforce identical depth limits.
+func CanonicalizeMultiDocArray(input []byte, o Options, sortSet bool) ([]byte, error) {
+	if o.Limits.MaxDepth < 1 {
+		return nil, &Refusal{Code: TooDeep, Offset: 0, Message: "nesting exceeds max depth"}
+	}
+	inner := o
+	inner.Limits.MaxDepth = o.Limits.MaxDepth - 1
+	// Envelope is "[" + "]" (2 bytes) plus "," (1 byte) between elements.
+	docs, err := canonicalizeStreamWithBudget(input, inner, 2, 1)
+	if err != nil {
+		return nil, err
+	}
+	if sortSet {
+		out, err := canon.AssembleCanonicalSet(docs, projectionLimits(o.Limits))
+		return out, fromCanon(err)
+	}
+	var buf bytes.Buffer
+	buf.WriteByte('[')
+	for i, d := range docs {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		buf.Write(d)
+	}
+	buf.WriteByte(']')
+	return buf.Bytes(), nil
+}
+
 // projectionLimits returns the limits for the projected JSON: the input was
 // already bounded by MaxBytes, so only that limit is lifted.
 func projectionLimits(l canon.Limits) canon.Limits {
@@ -191,20 +354,26 @@ func fromCanon(err error) error {
 	return err
 }
 
-func fromYAMLError(e *yaml.Error) *Refusal {
+func fromYAMLError(e *yaml.Error, multiDoc bool) *Refusal {
 	off := -1
 	if loc, ok := e.Location(); ok {
 		off = loc.ByteOffset
 	}
 	r := &Refusal{Offset: off, Message: e.Message}
 	switch e.Kind {
+	case yaml.ErrorKindOutputLimitExceeded:
+		r.Code = TooLarge
 	case yaml.ErrorKindLimitExceeded:
 		switch e.Detail.Limit {
 		case yaml.LimitMaxDepth:
 			r.Code = TooDeep
 		case yaml.LimitMaxDocuments:
-			r.Code = MultiDocumentStream
-			r.Message = "stream holds more than one document"
+			if multiDoc {
+				r.Code = TooLarge
+			} else {
+				r.Code = MultiDocumentStream
+				r.Message = "stream holds more than one document"
+			}
 		default:
 			r.Code = TooLarge
 		}
@@ -215,6 +384,15 @@ func fromYAMLError(e *yaml.Error) *Refusal {
 	case yaml.ErrorKindInvalidKey:
 		// A NaN key: a float key, which is never a string.
 		r.Code = NonStringKey
+	case yaml.ErrorKindType:
+		switch e.Detail.Found {
+		case "non_string_key":
+			r.Code = NonStringKey
+		case "noncharacter":
+			r.Code = Noncharacter
+		default:
+			r.Code = InvalidYAML
+		}
 	case yaml.ErrorKindMergeRejected:
 		r.Code = MergeKeyRejected
 	case yaml.ErrorKindUnknownTag:
@@ -247,133 +425,6 @@ func nodeOffset(n yaml.Node) int {
 	}
 	return -1
 }
-
-// maxSafeInteger is 2^53 - 1.
-const maxSafeInteger = 1<<53 - 1
-
-// walker writes JSON text for a resolved node tree. Its recursion is bounded
-// by the depth limit (and by the loader, which never exceeds 255 levels).
-type walker struct {
-	limits canon.Limits
-	out    []byte
-}
-
-// node writes n, which sits under depth collections.
-func (w *walker) node(n yaml.Node, depth int) error {
-	v := n.Value()
-	switch v.Kind() {
-	case yaml.ValueKindNull:
-		w.out = append(w.out, "null"...)
-	case yaml.ValueKindBool:
-		b, _ := v.AsBool()
-		w.out = strconv.AppendBool(w.out, b)
-	case yaml.ValueKindInt:
-		i, _ := v.AsInt()
-		// Exact integer comparison; no conversion to float first.
-		x, ok := i.Int64()
-		if !ok || x > maxSafeInteger || x < -maxSafeInteger {
-			return &Refusal{Code: IntegerOutsideIJSON, Offset: nodeOffset(n), Message: "integer outside -(2^53-1)..2^53-1"}
-		}
-		w.out = strconv.AppendInt(w.out, x, 10)
-	case yaml.ValueKindFloat:
-		f, _ := v.AsFloat()
-		if math.IsNaN(f) || math.IsInf(f, 0) {
-			return &Refusal{Code: NonFiniteNumber, Offset: nodeOffset(n), Message: "float is not finite"}
-		}
-		// Shortest round-trip spelling; canonicalization reformats it.
-		w.out = strconv.AppendFloat(w.out, f, 'g', -1, 64)
-	case yaml.ValueKindString:
-		s, _ := v.AsStr()
-		return w.str(s, nodeOffset(n))
-	case yaml.ValueKindSequence:
-		if err := w.enter(n, depth); err != nil {
-			return err
-		}
-		items, _ := v.AsSequence()
-		w.out = append(w.out, '[')
-		for i, item := range items {
-			if i > 0 {
-				w.out = append(w.out, ',')
-			}
-			if err := w.node(item, depth+1); err != nil {
-				return err
-			}
-		}
-		w.out = append(w.out, ']')
-	case yaml.ValueKindMapping:
-		if err := w.enter(n, depth); err != nil {
-			return err
-		}
-		m, _ := v.AsMapping()
-		w.out = append(w.out, '{')
-		for i := 0; i < m.Len(); i++ {
-			k, val := m.At(i)
-			if i > 0 {
-				w.out = append(w.out, ',')
-			}
-			kv := k.Value()
-			switch kv.Kind() {
-			case yaml.ValueKindString:
-			case yaml.ValueKindTagged:
-				return &Refusal{Code: UnsupportedTag, Offset: nodeOffset(k), Message: "tagged mapping key"}
-			default:
-				return &Refusal{Code: NonStringKey, Offset: nodeOffset(k), Message: "mapping key is " + kv.KindName() + ", not string"}
-			}
-			ks, _ := kv.AsStr()
-			if err := w.str(ks, nodeOffset(k)); err != nil {
-				return err
-			}
-			w.out = append(w.out, ':')
-			if err := w.node(val, depth+1); err != nil {
-				return err
-			}
-		}
-		w.out = append(w.out, '}')
-	case yaml.ValueKindTagged:
-		return &Refusal{Code: UnsupportedTag, Offset: nodeOffset(n), Message: "tag outside the Core Schema"}
-	default:
-		return &Refusal{Code: InvalidYAML, Offset: nodeOffset(n), Message: "unknown value kind " + v.KindName()}
-	}
-	return nil
-}
-
-// enter checks that a collection at depth+1 fits the depth limit.
-func (w *walker) enter(n yaml.Node, depth int) error {
-	if depth+1 > w.limits.MaxDepth || depth+1 > maxYAMLDepth {
-		return &Refusal{Code: TooDeep, Offset: nodeOffset(n), Message: "nesting exceeds max depth"}
-	}
-	return nil
-}
-
-// str writes s as a JSON string, refusing noncharacters and ill-formed UTF-8.
-func (w *walker) str(s string, off int) error {
-	for i := 0; i < len(s); {
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && size <= 1 {
-			return &Refusal{Code: InvalidUTF8, Offset: off, Message: "string is not valid UTF-8"}
-		}
-		if IsNoncharacter(r) {
-			return &Refusal{Code: Noncharacter, Offset: off, Message: fmt.Sprintf("noncharacter U+%04X", r)}
-		}
-		i += size
-	}
-	w.out = append(w.out, '"')
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c == '"' || c == '\\':
-			w.out = append(w.out, '\\', c)
-		case c < 0x20:
-			w.out = append(w.out, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xf])
-		default:
-			w.out = append(w.out, c)
-		}
-	}
-	w.out = append(w.out, '"')
-	return nil
-}
-
-const hex = "0123456789abcdef"
 
 // IsNoncharacter reports whether r is one of the 66 Unicode noncharacters
 // (U+FDD0..U+FDEF and U+nFFFE, U+nFFFF for planes 0 through 16).
