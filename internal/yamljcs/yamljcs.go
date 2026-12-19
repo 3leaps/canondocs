@@ -126,20 +126,55 @@ func LoadOptions(o Options) yaml.Options {
 	return y
 }
 
+// checkZeroLimits enforces exact zero limits on a loaded YAML node tree where
+// yaml.Options.Validate() requires positive (>= 1) budgets.
+func checkZeroLimits(root yaml.Node, l canon.Limits) error {
+	if l.MaxDepth > 0 && l.MaxStringBytes > 0 && l.MaxObjectMembers > 0 {
+		return nil
+	}
+	stack := []yaml.Node{root}
+	for len(stack) > 0 {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		v := n.Value()
+		switch v.Kind() {
+		case yaml.ValueKindString:
+			if l.MaxStringBytes <= 0 {
+				if s, ok := v.AsStr(); ok && len(s) > 0 {
+					return &Refusal{Code: TooLarge, Offset: nodeOffset(n), Message: "string exceeds max string bytes"}
+				}
+			}
+		case yaml.ValueKindSequence:
+			if l.MaxDepth <= 0 {
+				return &Refusal{Code: TooDeep, Offset: nodeOffset(n), Message: "nesting exceeds max depth"}
+			}
+			items, _ := v.AsSequence()
+			for i := len(items) - 1; i >= 0; i-- {
+				stack = append(stack, items[i])
+			}
+		case yaml.ValueKindMapping:
+			if l.MaxDepth <= 0 {
+				return &Refusal{Code: TooDeep, Offset: nodeOffset(n), Message: "nesting exceeds max depth"}
+			}
+			m, _ := v.AsMapping()
+			if l.MaxObjectMembers <= 0 && m.Len() > 0 {
+				return &Refusal{Code: TooLarge, Offset: nodeOffset(n), Message: "mapping exceeds max object members"}
+			}
+			for i := m.Len() - 1; i >= 0; i-- {
+				k, val := m.At(i)
+				stack = append(stack, val, k)
+			}
+		}
+	}
+	return nil
+}
+
 // encodeNode projects one loaded YAML node to I-JSON bytes via yamlprims'
 // EncodeIJSONWith, enforcing exact zero-limit pre-checks where yaml.Options
 // requires positive budgets.
 func encodeNode(n yaml.Node, o Options, yopts yaml.Options, multiDoc bool) ([]byte, error) {
-	if o.Limits.MaxDepth <= 0 {
-		k := n.Value().Kind()
-		if k == yaml.ValueKindSequence || k == yaml.ValueKindMapping {
-			return nil, &Refusal{Code: TooDeep, Offset: nodeOffset(n), Message: "nesting exceeds max depth"}
-		}
-	}
-	if o.Limits.MaxStringBytes <= 0 {
-		if s, ok := n.Value().AsStr(); ok && len(s) > 0 {
-			return nil, &Refusal{Code: TooLarge, Offset: nodeOffset(n), Message: "string exceeds max string bytes"}
-		}
+	if err := checkZeroLimits(n, o.Limits); err != nil {
+		return nil, err
 	}
 	s, yerr := yaml.EncodeIJSONWith(n, yopts)
 	if yerr != nil {
@@ -193,13 +228,23 @@ func SortCanonicalSet(input []byte, o Options) ([]byte, error) {
 }
 
 // CanonicalizeStream loads a YAML stream of one or more documents and returns
-// the RFC 8785 canonical bytes of each document in order.
+// the RFC 8785 canonical bytes of each document in order. Aggregate canonical
+// output across all documents is bounded by LoadOptions(o).Limits.MaxOutputBytes.
 func CanonicalizeStream(input []byte, o Options) ([][]byte, error) {
+	return canonicalizeStreamWithBudget(input, o, 0, 0)
+}
+
+// canonicalizeStreamWithBudget loads and canonicalizes every document in input
+// while enforcing a shared output ceiling across all documents plus framing
+// overhead (frameBase bytes for the envelope plus framePerDoc bytes per
+// document).
+func canonicalizeStreamWithBudget(input []byte, o Options, frameBase, framePerDoc int) ([][]byte, error) {
 	if len(input) > max(o.Limits.MaxBytes, 0) {
 		return nil, &Refusal{Code: TooLarge, Offset: max(o.Limits.MaxBytes, 0), Message: "input exceeds max bytes"}
 	}
 	yopts := LoadOptions(o)
 	yopts.Limits.MaxDocuments = yaml.DefaultIJSONOptions().Limits.MaxDocuments
+	maxOut := yopts.Limits.MaxOutputBytes
 	docs, yerr := yaml.LoadAllBytes(input, yopts)
 	if yerr != nil {
 		return nil, fromYAMLError(yerr, true)
@@ -209,8 +254,18 @@ func CanonicalizeStream(input []byte, o Options) ([][]byte, error) {
 	}
 	pl := projectionLimits(o.Limits)
 	out := make([][]byte, 0, len(docs))
-	for _, doc := range docs {
-		j, err := encodeNode(doc.IntoRoot(), o, yopts, true)
+	used := frameBase
+	if used > maxOut {
+		return nil, &Refusal{Code: TooLarge, Offset: -1, Message: "multi-document output exceeds max output bytes"}
+	}
+	for i, doc := range docs {
+		docOpts := yopts
+		rem := maxOut - used
+		if rem < 1 {
+			return nil, &Refusal{Code: TooLarge, Offset: docOffset(doc), Message: "multi-document output exceeds max output bytes"}
+		}
+		docOpts.Limits.MaxOutputBytes = rem
+		j, err := encodeNode(doc.IntoRoot(), o, docOpts, true)
 		if err != nil {
 			return nil, err
 		}
@@ -218,6 +273,14 @@ func CanonicalizeStream(input []byte, o Options) ([][]byte, error) {
 		if err != nil {
 			return nil, fromCanon(err)
 		}
+		need := len(c)
+		if i > 0 || frameBase == 0 {
+			need += framePerDoc
+		}
+		if need > maxOut-used {
+			return nil, &Refusal{Code: TooLarge, Offset: docOffset(doc), Message: "multi-document output exceeds max output bytes"}
+		}
+		used += need
 		out = append(out, c)
 	}
 	return out, nil
@@ -226,7 +289,7 @@ func CanonicalizeStream(input []byte, o Options) ([][]byte, error) {
 // CanonicalizeMultiDocNDJSON loads a YAML stream of one or more documents and
 // emits one LF-terminated RFC 8785 canonical JSON line per document.
 func CanonicalizeMultiDocNDJSON(input []byte, o Options) ([]byte, error) {
-	docs, err := CanonicalizeStream(input, o)
+	docs, err := canonicalizeStreamWithBudget(input, o, 0, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -241,9 +304,16 @@ func CanonicalizeMultiDocNDJSON(input []byte, o Options) ([]byte, error) {
 // CanonicalizeMultiDocArray loads a YAML stream of one or more documents and
 // emits one RFC 8785 canonical JSON array containing every document. When
 // sortSet is true, elements are sorted by their canonical bytes and duplicates
-// are refused.
+// are refused. One depth level is reserved for the outer JSON array wrapper so
+// plain, --digest, --vector and --sort-set enforce identical depth limits.
 func CanonicalizeMultiDocArray(input []byte, o Options, sortSet bool) ([]byte, error) {
-	docs, err := CanonicalizeStream(input, o)
+	if o.Limits.MaxDepth < 1 {
+		return nil, &Refusal{Code: TooDeep, Offset: 0, Message: "nesting exceeds max depth"}
+	}
+	inner := o
+	inner.Limits.MaxDepth = o.Limits.MaxDepth - 1
+	// Envelope is "[" + "]" (2 bytes) plus "," (1 byte) between elements.
+	docs, err := canonicalizeStreamWithBudget(input, inner, 2, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -291,6 +361,8 @@ func fromYAMLError(e *yaml.Error, multiDoc bool) *Refusal {
 	}
 	r := &Refusal{Offset: off, Message: e.Message}
 	switch e.Kind {
+	case yaml.ErrorKindOutputLimitExceeded:
+		r.Code = TooLarge
 	case yaml.ErrorKindLimitExceeded:
 		switch e.Detail.Limit {
 		case yaml.LimitMaxDepth:

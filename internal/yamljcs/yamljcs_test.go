@@ -249,8 +249,78 @@ func TestZeroLimitsPreChecks(t *testing.T) {
 	if _, err := ToJSON([]byte(`"a"`), o2); code(err) != TooLarge {
 		t.Fatalf("MaxStringBytes=0 non-empty string: %v", err)
 	}
+	if _, err := ToJSON([]byte(`["a"]`), o2); code(err) != TooLarge {
+		t.Fatalf("MaxStringBytes=0 nested string: %v", err)
+	}
+	if _, err := ToJSON([]byte(`a: 1`), o2); code(err) != TooLarge {
+		t.Fatalf("MaxStringBytes=0 mapping key: %v", err)
+	}
 	if out, err := ToJSON([]byte(`""`), o2); err != nil || string(out) != `""` {
 		t.Fatalf("MaxStringBytes=0 empty string: %q %v", out, err)
+	}
+
+	o3 := Options{Limits: DefaultLimits()}
+	o3.Limits.MaxObjectMembers = 0
+	if _, err := ToJSON([]byte(`a: 1`), o3); code(err) != TooLarge {
+		t.Fatalf("MaxObjectMembers=0 1-entry mapping: %v", err)
+	}
+	if _, err := ToJSON([]byte(`[{a: 1}]`), o3); code(err) != TooLarge {
+		t.Fatalf("MaxObjectMembers=0 nested mapping: %v", err)
+	}
+	if out, err := ToJSON([]byte(`{}`), o3); err != nil || string(out) != `{}` {
+		t.Fatalf("MaxObjectMembers=0 empty mapping: %q %v", out, err)
+	}
+}
+
+func TestOutputLimitExceededMapsToTooLarge(t *testing.T) {
+	// Verify yaml.ErrorKindOutputLimitExceeded maps to TooLarge in both
+	// single-document and multi-document modes.
+	yerr := &yaml.Error{Kind: yaml.ErrorKindOutputLimitExceeded, Message: "output exceeds max_output_bytes"}
+	if r := fromYAMLError(yerr, false); r.Code != TooLarge {
+		t.Fatalf("single-doc output limit: got %v, want too_large", r.Code)
+	}
+	if r := fromYAMLError(yerr, true); r.Code != TooLarge {
+		t.Fatalf("multi-doc output limit: got %v, want too_large", r.Code)
+	}
+	// Exercise EncodeIJSONWith hitting MaxOutputBytes directly.
+	o := Options{Limits: DefaultLimits()}
+	yopts := LoadOptions(o)
+	yopts.Limits.MaxOutputBytes = 4
+	if _, err := encodeNode(yaml.NewSyntheticNode(yaml.StringValue("hello")), o, yopts, false); code(err) != TooLarge {
+		t.Fatalf("encodeNode MaxOutputBytes: %v", err)
+	}
+}
+
+func TestMultiDocArrayDepthAccounting(t *testing.T) {
+	// MaxDepth=0: outer array wrapper itself is depth 1 -> refused.
+	o0 := Options{Limits: DefaultLimits()}
+	o0.Limits.MaxDepth = 0
+	for _, sortSet := range []bool{false, true} {
+		if _, err := CanonicalizeMultiDocArray([]byte("1\n"), o0, sortSet); code(err) != TooDeep {
+			t.Fatalf("MaxDepth=0 sortSet=%v: %v", sortSet, err)
+		}
+	}
+
+	// MaxDepth=1: scalar doc fits inside depth-1 array; sequence doc is depth 2 -> refused.
+	o1 := Options{Limits: DefaultLimits()}
+	o1.Limits.MaxDepth = 1
+	for _, sortSet := range []bool{false, true} {
+		out, err := CanonicalizeMultiDocArray([]byte("---\n1\n---\n2\n"), o1, sortSet)
+		if err != nil || string(out) != "[1,2]" {
+			t.Fatalf("MaxDepth=1 scalars sortSet=%v: %q %v", sortSet, out, err)
+		}
+		if _, err := CanonicalizeMultiDocArray([]byte("---\n[1]\n"), o1, sortSet); code(err) != TooDeep {
+			t.Fatalf("MaxDepth=1 nested seq sortSet=%v: %v", sortSet, err)
+		}
+	}
+}
+
+func TestMultiDocAggregateOutputBudget(t *testing.T) {
+	// Two 1-byte scalars "[1,2]" need 5 bytes with array framing, or 4 bytes in NDJSON.
+	// Exceeding the aggregate output budget must return TooLarge.
+	o := Options{Limits: DefaultLimits()}
+	if _, err := canonicalizeStreamWithBudget([]byte("---\n1\n---\n2\n"), o, yaml.DefaultIJSONMaxOutputBytes, 1); code(err) != TooLarge {
+		t.Fatalf("exceeded aggregate budget: %v", err)
 	}
 }
 

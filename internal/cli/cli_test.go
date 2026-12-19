@@ -465,6 +465,17 @@ func TestMultiDocCLI(t *testing.T) {
 		t.Fatalf("array sort-set: exit %d %q %q", code, out, errs)
 	}
 
+	// Depth parity across plain, --digest, --vector, and --sort-set for --multi-doc=array.
+	for _, extra := range [][]string{nil, {"--digest"}, {"--vector"}, {"--sort-set"}} {
+		args := append([]string{"jcs", "--from", "yaml", "--multi-doc=array", "--max-depth", "1"}, extra...)
+		if _, errs, code := run(t, "---\n[1]\n", args...); code != ExitRefused || !strings.Contains(errs, "too_deep") {
+			t.Fatalf("%v nested seq at max-depth 1: exit %d %q", args, code, errs)
+		}
+		if _, errs, code := run(t, "---\n1\n---\n2\n", args...); code != ExitOK || errs != "" {
+			t.Fatalf("%v scalars at max-depth 1: exit %d %q", args, code, errs)
+		}
+	}
+
 	// Usage errors.
 	for _, args := range [][]string{
 		{"jcs", "--from", "yaml", "--multi-doc=bogus"},
