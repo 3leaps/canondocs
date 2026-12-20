@@ -15,6 +15,10 @@ only dependencies are two pure-Go libraries:
 - [yamlprims](https://github.com/3leaps/yamlprims) (`yaml` package) for YAML
   1.2.2 Core Schema loading.
 
+For an overview of the YAML+JSON canonical digest pair across `yamlprims`,
+`canonprims`, and `canondocs`, see
+[docs/guides/yaml-json-digest-pair.md](docs/guides/yaml-json-digest-pair.md).
+
 ## Install
 
 ```sh
