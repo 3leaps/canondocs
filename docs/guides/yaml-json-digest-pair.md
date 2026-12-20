@@ -66,10 +66,10 @@ each pair is cross-checked against the same 75 vectors.
 
 Neither stage repairs or guesses ambiguous input:
 
-- **Single document by default:** empty/comment-only streams (`empty_stream`)
-  and multi-document streams (`multi_document_stream`) are refused unless a
-  multi-document mode (`--multi-doc=array` or `--multi-doc=ndjson`) is
-  explicitly selected.
+- **Single document by default:** empty or comment-only streams
+  (`empty_stream`) are refused in every mode. Multi-document streams
+  (`multi_document_stream`) are refused by default unless a multi-document mode
+  (`--multi-doc=array` or `--multi-doc=ndjson`) is explicitly selected.
 - **String keys, no duplicates:** non-string mapping keys (`non_string_key`) and
   repeated keys (`duplicate_key`) are refused.
 - **Safe numbers:** `.nan`, `.inf`, `-.inf`, and overflowing floats
