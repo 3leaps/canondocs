@@ -12,7 +12,7 @@ YAML 1.2.2 Core Schema -> RFC 7493 I-JSON (yamlprims) -> RFC 8785 JCS (canonprim
 
 | Component | Role | Current release | Links |
 | --- | --- | --- | --- |
-| **[yamlprims](https://github.com/3leaps/yamlprims)** | YAML 1.2.2 Core Schema loader and I-JSON (RFC 7493) projector (`EncodeIJSONWith`) | `v0.4.0` (spec `1.9`) | Rust (`yamlprims`), Go (`github.com/3leaps/yamlprims/yaml`), Python (`yamlprims`), npm (`@3leaps/yamlprims`, WASM-backed at `0.4.0`) |
+| **[yamlprims](https://github.com/3leaps/yamlprims)** | YAML 1.2.2 Core Schema loader and I-JSON (RFC 7493) projector (`EncodeIJSONWith`) | `v0.5.1` (spec `1.9`) | Rust (`yamlprims`), Go (`github.com/3leaps/yamlprims/yaml`), Python (`yamlprims`), native TypeScript (`@3leaps/yamlprims`) |
 | **[canonprims](https://github.com/3leaps/canonprims)** | RFC 8785 JSON Canonicalization Scheme (`jcs/rfc8785`) and SHA-256 digests | `v0.2.1` | Rust (`canonprims-core`, `canonprims-json`), Go (`github.com/3leaps/canonprims/canon`), pure Python (`canonprims`), native TypeScript (`@3leaps/canonprims`) |
 | **[canondocs](https://github.com/3leaps/canondocs)** | Single-binary CLI composing `yamlprims` + `canonprims` for JSON, YAML, and NDJSON | `v0.2.0` | Homebrew (`3leaps/tap/canondocs`), Scoop (`3leaps/scoop-bucket`), `go install`, signed GitHub release binaries |
 
